@@ -30,12 +30,17 @@ on:
         description: Publish artifacts as a GitHub Release
         type: boolean
         default: false
+      prerelease:
+        description: Mark published GitHub Release as pre-release
+        type: boolean
+        default: false
 
 jobs:
   prepare:
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
+      version_tag: ${{ steps.resolve-version.outputs.version_tag }}
       kernel_sha: ${{ steps.resolve-refs.outputs.kernel_sha }}
       bakasu_sha: ${{ steps.resolve-refs.outputs.bakasu_sha }}
       ak3_sha: ${{ steps.resolve-refs.outputs.ak3_sha }}
@@ -61,6 +66,62 @@ jobs:
           print("matrix=" + payload)
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"matrix={payload}\n")
+          PY
+
+      - name: Resolve version tag
+        id: resolve-version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import subprocess
+
+          ref_type = os.environ["REF_TYPE"]
+          ref_name = os.environ["REF_NAME"]
+          repo = os.environ["GITHUB_REPO"]
+
+          if ref_type == "tag":
+              version_tag = ref_name
+          else:
+              today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+              pat = re.compile(rf"^{today}-r(\d+)$")
+              max_rev = 0
+
+              p = subprocess.run(
+                  ["gh", "release", "list", "--repo", repo, "--limit", "100", "--json", "tagName"],
+                  text=True,
+                  capture_output=True,
+              )
+              if p.returncode == 0 and p.stdout.strip():
+                  for rel in json.loads(p.stdout):
+                      m = pat.match(rel["tagName"])
+                      if m:
+                          max_rev = max(max_rev, int(m.group(1)))
+
+              p_tags = subprocess.run(
+                  ["git", "ls-remote", "--tags", f"https://github.com/{repo}.git", f"refs/tags/{today}-r*"],
+                  text=True,
+                  capture_output=True,
+              )
+              if p_tags.returncode == 0:
+                  for line in p_tags.stdout.splitlines():
+                      tag_ref = line.split("\t", 1)[-1].removeprefix("refs/tags/").removesuffix("^{}")
+                      m = pat.match(tag_ref)
+                      if m:
+                          max_rev = max(max_rev, int(m.group(1)))
+
+              version_tag = f"{today}-r{max_rev + 1}"
+
+          print("version_tag=" + version_tag)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"version_tag={version_tag}\n")
           PY
 
       - name: Resolve upstream commits
@@ -132,18 +193,13 @@ jobs:
 
       - name: Build kernel and package AnyKernel3 zip
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            VERSION_TAG="${GITHUB_REF_NAME}"
-          else
-            VERSION_TAG="$(date -u +%Y%m%d)"
-          fi
           ARGS=(
             --variant "${{ matrix.variant }}"
             --device "${{ matrix.device }}"
             --kernel-dir /tmp/kernel
             --anykernel-dir AnyKernel3
             --toolchain-dir toolchain
-            --version-tag "${VERSION_TAG}"
+            --version-tag "${{ needs.prepare.outputs.version_tag }}"
           )
           if [[ "${{ matrix.variant }}" == "riverosu" ]]; then
             ARGS+=(--bakasu-dir BakaSU)
@@ -180,12 +236,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPO: ${{ github.repository }}
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
           KERNEL_SHA: ${{ needs.prepare.outputs.kernel_sha }}
           BAKASU_SHA: ${{ needs.prepare.outputs.bakasu_sha }}
           RIVEROS_SHA: ${{ github.sha }}
           REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          RUN_NUMBER: ${{ github.run_number }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease || 'false' }}
         run: |
           git clone --filter=blob:none --no-checkout --single-branch --branch 17.0 \
             https://github.com/kisodev/android_kernel_xiaomi_sdm845.git /tmp/kernel-meta
@@ -205,26 +261,17 @@ jobs:
           import subprocess
 
           repo = os.environ["GITHUB_REPO"]
+          tag = os.environ["VERSION_TAG"]
           kernel_sha = os.environ["KERNEL_SHA"]
           bakasu_sha = os.environ["BAKASU_SHA"]
           riveros_sha = os.environ["RIVEROS_SHA"]
-          ref_type = os.environ["REF_TYPE"]
-          ref_name = os.environ["REF_NAME"]
-          run_number = os.environ["RUN_NUMBER"]
+          is_prerelease = os.environ["REF_TYPE"] != "tag" and os.environ["INPUT_PRERELEASE"].lower() == "true"
 
           def out(cmd, cwd=None, check=True):
               p = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
               if check and p.returncode != 0:
                   raise RuntimeError(f"{cmd} failed: {p.stderr}")
               return p.returncode, p.stdout.strip()
-
-          if ref_type == "tag":
-              tag = ref_name
-              is_prerelease = False
-          else:
-              today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
-              tag = f"nightly-{today}-{run_number}"
-              is_prerelease = True
 
           _, makefile = out(["git", "-C", "/tmp/kernel-meta", "show", f"{kernel_sha}:Makefile"])
           mk = {}
@@ -323,13 +370,16 @@ jobs:
               f"<!-- riverose-meta: kernel={kernel_sha} bakasu={bakasu_sha} riverose={riveros_sha} -->",
           ]
 
+          build_date = datetime.datetime.now(datetime.timezone.utc).strftime("%d/%m/%Y")
           pathlib.Path("/tmp/release-notes.md").write_text("\n".join(lines) + "\n")
           pathlib.Path("/tmp/telegram-meta.json").write_text(json.dumps({
               "tag": tag,
               "is_prerelease": is_prerelease,
               "linux_ver": linux_ver,
-              "bakasu": f"{bakasu_tag}-{bakasu_short}",
+              "bakasu_tag": bakasu_tag,
+              "bakasu_code": bakasu_code,
               "susfs_ver": susfs_ver,
+              "build_date": build_date,
               "prev_tag": prev[0] if prev is not None else None,
               "changes": tg_changes,
           }))
@@ -379,31 +429,59 @@ jobs:
           repo = os.environ["GITHUB_REPO"]
           meta = json.loads(pathlib.Path("/tmp/telegram-meta.json").read_text())
 
-          files = sorted(p.name for p in pathlib.Path("release-assets").glob("*.zip"))
-          title = f"Riverose {meta['tag']}"
+          device_order = ["dipper", "beryllium", "equuleus", "perseus", "polaris", "ursa"]
+          suffix = f"-{meta['tag']}.zip"
+          variants_found = set()
+          devices_found = []
+          for p in sorted(pathlib.Path("release-assets").glob("*.zip")):
+              for v in ("riverose", "riverosu"):
+                  if p.name.startswith(f"{v}-") and p.name.endswith(suffix):
+                      variants_found.add(v)
+                      dev = p.name[len(v) + 1 : -len(suffix)]
+                      if dev not in devices_found:
+                          devices_found.append(dev)
+          devices_found.sort(key=lambda d: (device_order.index(d) if d in device_order else 999, d))
+
+          title = f"Riverose Kernel — {meta['tag']}"
           if meta["is_prerelease"]:
               title += " (Pre-release)"
 
+          variant_parts = []
+          if "riverose" in variants_found:
+              variant_parts.append("<code>riverose</code> (Vanilla)")
+          if "riverosu" in variants_found:
+              variant_parts.append(
+                  f"<code>riverosu</code> (<code>BakaSU {html.escape(meta['bakasu_tag'])} ({meta['bakasu_code']})</code> + <code>SUSFS {html.escape(meta['susfs_ver'])}</code>)"
+              )
+
           lines = [
-              f"<b>{html.escape(title)}</b>",
+              f"🌹 <b>{html.escape(title)}</b>",
               "",
-              f"<b>Linux:</b> <code>{html.escape(meta['linux_ver'])}</code>",
-              f"<b>BakaSU:</b> <code>{html.escape(meta['bakasu'])}</code> | <b>SUSFS:</b> <code>{html.escape(meta['susfs_ver'])}</code>",
+              "👤 <b>Maintainer:</b> <code>neroices</code>",
+              f"📱 <b>Devices:</b> <code>{html.escape(', '.join(devices_found))}</code>",
+              f"🧬 <b>Linux:</b> <code>{html.escape(meta['linux_ver'])}</code>",
+              f"⚙️ <b>Variants:</b> {' · '.join(variant_parts)}",
+              f"📅 <b>Date:</b> <code>{html.escape(meta['build_date'])}</code>",
+              "",
+              "📋 <b>Changelog:</b>",
           ]
 
-          if files:
-              lines += ["", "<b>Builds:</b>"] + [f"• <code>{html.escape(f)}</code>" for f in files]
-
           changes = meta.get("changes", [])
-          lines += ["", "<b>Changes:</b>"]
           if meta["prev_tag"] is None:
               lines.append("• Initial release")
           elif changes:
-              lines += [f"• {html.escape(c)}" for c in changes[:10]]
+              log_items = [f"• {html.escape(c)}" for c in changes[:10]]
               if len(changes) > 10:
-                  lines.append(f"• ... and {len(changes) - 10} more")
+                  log_items.append(f"• ... and {len(changes) - 10} more")
+              lines.append("<blockquote expandable>" + "\n".join(log_items) + "</blockquote>")
           else:
               lines.append("• No kernel source changes")
+
+          tags = ["#riverose"]
+          if "riverosu" in variants_found:
+              tags.append("#riverosu")
+          tags += ["#mi845", "#sdm845"]
+          lines += ["", " ".join(tags)]
 
           rel_url = f"https://github.com/{repo}/releases/tag/{meta['tag']}"
           text = "\n".join(lines)
