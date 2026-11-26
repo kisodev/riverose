@@ -471,9 +471,10 @@ jobs:
           if meta["prev_tag"] is None:
               lines.append("• Initial release")
           elif changes:
-              lines += [f"• {html.escape(c)}" for c in changes[:10]]
+              log_items = [f"• {html.escape(c)}" for c in changes[:10]]
               if len(changes) > 10:
-                  lines.append(f"• ... and {len(changes) - 10} more")
+                  log_items.append(f"• ... and {len(changes) - 10} more")
+              lines.append("<blockquote expandable>" + "\n".join(log_items) + "</blockquote>")
           else:
               lines.append("• No kernel source changes")
 
