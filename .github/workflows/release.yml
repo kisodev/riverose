@@ -449,32 +449,31 @@ jobs:
 
           variant_parts = []
           if "riverose" in variants_found:
-              variant_parts.append("<code>riverose</code> (Vanilla)")
+              variant_parts.append("riverose (Vanilla)")
           if "riverosu" in variants_found:
               variant_parts.append(
-                  f"<code>riverosu</code> (<code>BakaSU {html.escape(meta['bakasu_tag'])} ({meta['bakasu_code']})</code> + <code>SUSFS {html.escape(meta['susfs_ver'])}</code>)"
+                  f"riverosu (BakaSU {html.escape(meta['bakasu_tag'])} ({meta['bakasu_code']}) + SUSFS {html.escape(meta['susfs_ver'])})"
               )
 
           lines = [
               f"🌹 <b>{html.escape(title)}</b>",
               "",
-              "👤 <b>Maintainer:</b> <code>neroices</code>",
-              f"📱 <b>Devices:</b> <code>{html.escape(', '.join(devices_found))}</code>",
-              f"🧬 <b>Linux:</b> <code>{html.escape(meta['linux_ver'])}</code>",
+              "👤 <b>Maintainer:</b> neroices",
+              f"📱 <b>Devices:</b> {html.escape(', '.join(devices_found))}",
+              f"🐧 <b>Linux:</b> {html.escape(meta['linux_ver'])}",
               f"⚙️ <b>Variants:</b> {' · '.join(variant_parts)}",
-              f"📅 <b>Date:</b> <code>{html.escape(meta['build_date'])}</code>",
+              f"📅 <b>Date:</b> {html.escape(meta['build_date'])}",
               "",
-              "📋 <b>Changelog:</b>",
+              "<b>Changes:</b>",
           ]
 
           changes = meta.get("changes", [])
           if meta["prev_tag"] is None:
               lines.append("• Initial release")
           elif changes:
-              log_items = [f"• {html.escape(c)}" for c in changes[:10]]
+              lines += [f"• {html.escape(c)}" for c in changes[:10]]
               if len(changes) > 10:
-                  log_items.append(f"• ... and {len(changes) - 10} more")
-              lines.append("<blockquote expandable>" + "\n".join(log_items) + "</blockquote>")
+                  lines.append(f"• ... and {len(changes) - 10} more")
           else:
               lines.append("• No kernel source changes")
 
