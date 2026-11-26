@@ -411,6 +411,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DONATE_URL: ${{ vars.DONATE_URL }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
           if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
@@ -424,9 +425,11 @@ jobs:
           import pathlib
           import urllib.error
           import urllib.request
+          import uuid
 
           token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
           chat_id = os.environ["TELEGRAM_CHAT_ID"].strip()
+          donate_url = os.environ.get("DONATE_URL", "").strip()
           repo = os.environ["GITHUB_REPO"]
           meta = json.loads(pathlib.Path("/tmp/telegram-meta.json").read_text())
 
@@ -455,7 +458,7 @@ jobs:
                   f"riverosu (BakaSU {html.escape(meta['bakasu_tag'])} ({meta['bakasu_code']}) + SUSFS {html.escape(meta['susfs_ver'])})"
               )
 
-          lines = [
+          header_lines = [
               f"🌹 <b>{html.escape(title)}</b>",
               "",
               "👤 <b>Maintainer:</b> neroices",
@@ -467,43 +470,90 @@ jobs:
               "<b>Changes:</b>",
           ]
 
-          changes = meta.get("changes", [])
-          if meta["prev_tag"] is None:
-              lines.append("• Initial release")
-          elif changes:
-              log_items = [f"• {html.escape(c)}" for c in changes[:10]]
-              if len(changes) > 10:
-                  log_items.append(f"• ... and {len(changes) - 10} more")
-              lines.append("<blockquote expandable>" + "\n".join(log_items) + "</blockquote>")
-          else:
-              lines.append("• No kernel source changes")
-
           tags = ["#riverose"]
           if "riverosu" in variants_found:
               tags.append("#riverosu")
           tags += ["#mi845", "#sdm845"]
-          lines += ["", " ".join(tags)]
+          footer = " ".join(tags)
 
+          banner = pathlib.Path("assets/banner.png")
+          limit = 1024 if banner.is_file() else 4096
+          header = "\n".join(header_lines)
+          budget = limit - len(header) - len(footer) - 3
+
+          changes = meta.get("changes", [])
+          if meta["prev_tag"] is None:
+              change_block = "• Initial release"
+          elif not changes:
+              change_block = "• No kernel source changes"
+          else:
+              wrap_open = "<blockquote expandable>"
+              wrap_close = "</blockquote>"
+              inner_budget = budget - len(wrap_open) - len(wrap_close)
+              chosen = []
+              for idx, subj in enumerate(changes[:10]):
+                  item = f"• {html.escape(subj[:120] + ('...' if len(subj) > 120 else ''))}"
+                  remaining = len(changes) - (idx + 1)
+                  more = f"\n• ... and {remaining} more" if remaining > 0 else ""
+                  candidate = "\n".join(chosen + [item]) + more
+                  if len(candidate) <= inner_budget:
+                      chosen.append(item)
+                  else:
+                      break
+              if chosen:
+                  remaining = len(changes) - len(chosen)
+                  if remaining > 0:
+                      chosen.append(f"• ... and {remaining} more")
+                  change_block = wrap_open + "\n".join(chosen) + wrap_close
+              else:
+                  change_block = f"• {len(changes)} updates (see GitHub Release)"
+
+          text = f"{header}\n{change_block}\n\n{footer}"
           rel_url = f"https://github.com/{repo}/releases/tag/{meta['tag']}"
-          text = "\n".join(lines)
-          if len(text) > 4000:
-              text = text[:3950] + "\n..."
+          buttons = [{"text": "Download", "url": rel_url}]
+          if donate_url:
+              buttons.append({"text": "Donate", "url": donate_url})
+          reply_markup = {"inline_keyboard": [buttons]}
 
-          payload = json.dumps({
-              "chat_id": chat_id,
-              "text": text,
-              "parse_mode": "HTML",
-              "disable_web_page_preview": True,
-              "reply_markup": {
-                  "inline_keyboard": [[{"text": "Download", "url": rel_url}]],
-              },
-          }).encode()
-          req = urllib.request.Request(
-              f"https://api.telegram.org/bot{token}/sendMessage",
-              data=payload,
-              headers={"Content-Type": "application/json"},
-              method="POST",
-          )
+          if banner.is_file():
+              boundary = uuid.uuid4().hex
+              parts = []
+              for k, v in {
+                  "chat_id": chat_id,
+                  "caption": text,
+                  "parse_mode": "HTML",
+                  "reply_markup": json.dumps(reply_markup),
+              }.items():
+                  parts.append(
+                      f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                  )
+              parts.append(
+                  f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="{banner.name}"\r\nContent-Type: image/png\r\n\r\n'.encode()
+                  + banner.read_bytes()
+                  + b"\r\n"
+              )
+              parts.append(f"--{boundary}--\r\n".encode())
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/sendPhoto",
+                  data=b"".join(parts),
+                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                  method="POST",
+              )
+          else:
+              payload = json.dumps({
+                  "chat_id": chat_id,
+                  "text": text,
+                  "parse_mode": "HTML",
+                  "disable_web_page_preview": True,
+                  "reply_markup": reply_markup,
+              }).encode()
+              req = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/sendMessage",
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+
           try:
               with urllib.request.urlopen(req, timeout=30) as resp:
                   body = json.loads(resp.read().decode())
