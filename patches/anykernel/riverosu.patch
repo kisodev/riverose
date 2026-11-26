@@ -1,0 +1,13 @@
+diff --git a/anykernel.sh b/anykernel.sh
+index fca2f0f..de7295d 100755
+--- a/anykernel.sh
++++ b/anykernel.sh
+@@ -4,7 +4,7 @@
+ ### AnyKernel setup
+ # global properties
+ properties() { '
+-kernel.string=Kernel for Xiaomi Mi 8 (4.19) by neroices
++kernel.string=riverosu (BakaSU + SUSFS) for Xiaomi SDM845 (4.19) by neroices
+ do.devicecheck=0
+ do.modules=0
+ do.systemless=1
