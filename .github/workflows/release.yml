@@ -422,10 +422,11 @@ jobs:
           import json
           import os
           import pathlib
+          import urllib.error
           import urllib.request
 
-          token = os.environ["TELEGRAM_BOT_TOKEN"]
-          chat_id = os.environ["TELEGRAM_CHAT_ID"]
+          token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+          chat_id = os.environ["TELEGRAM_CHAT_ID"].strip()
           repo = os.environ["GITHUB_REPO"]
           meta = json.loads(pathlib.Path("/tmp/telegram-meta.json").read_text())
 
@@ -503,9 +504,13 @@ jobs:
               headers={"Content-Type": "application/json"},
               method="POST",
           )
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              body = json.loads(resp.read().decode())
-              if not body.get("ok"):
-                  raise SystemExit(f"Telegram API error: {body}")
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  body = json.loads(resp.read().decode())
+                  if not body.get("ok"):
+                      raise SystemExit(f"Telegram API error: {body}")
+          except urllib.error.HTTPError as exc:
+              detail = exc.read().decode(errors="replace")
+              raise SystemExit(f"Telegram API HTTP {exc.code}: {detail}")
           print("Telegram notification sent.")
           PY
