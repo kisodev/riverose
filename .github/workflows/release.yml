@@ -269,18 +269,20 @@ jobs:
 
           def format_log(git_dir, base_url, old_sha, new_sha, limit=50):
               if old_sha == new_sha:
-                  return []
+                  return [], []
               rc_anc, _ = out(["git", "-C", git_dir, "merge-base", "--is-ancestor", old_sha, new_sha], check=False)
               if rc_anc != 0:
-                  return [f"- Updated from `{old_sha[:7]}` to [`{new_sha[:7]}`]({base_url}/commit/{new_sha})"]
+                  msg = f"Updated from {old_sha[:7]} to {new_sha[:7]}"
+                  return [msg], [f"- Updated from `{old_sha[:7]}` to [`{new_sha[:7]}`]({base_url}/commit/{new_sha})"]
               _, raw = out(["git", "-C", git_dir, "log", "--no-merges", "--format=%H%x00%s", f"{old_sha}..{new_sha}"])
               entries = [line.split("\x00", 1) for line in raw.splitlines() if "\x00" in line]
               if not entries:
-                  return []
+                  return [], []
+              subjects = [subj for _, subj in entries]
               lines = [f"- {subj} ([`{sha[:7]}`]({base_url}/commit/{sha}))" for sha, subj in entries[:limit]]
               if len(entries) > limit:
                   lines.append(f"- ... and {len(entries) - limit} more commits ([compare]({base_url}/compare/{old_sha[:7]}...{new_sha[:7]}))")
-              return lines
+              return subjects, lines
 
           lines = []
           if prev is None:
@@ -299,19 +301,22 @@ jobs:
               "- **Toolchain**: AOSP Clang `r563880c` (`21.0.0`)",
           ]
 
+          tg_changes = []
           if prev is not None:
               _, prev_k, prev_b, prev_r = prev
-              k_lines = format_log("/tmp/kernel-meta", "https://github.com/kisodev/android_kernel_xiaomi_sdm845", prev_k, kernel_sha, limit=50)
+              k_subj, k_lines = format_log("/tmp/kernel-meta", "https://github.com/kisodev/android_kernel_xiaomi_sdm845", prev_k, kernel_sha, limit=50)
               lines += ["", f"### Kernel Changes (`{prev_k[:7]}..{kernel_sha[:7]}`)" if prev_k != kernel_sha else "### Kernel Changes"]
               lines += k_lines if k_lines else ["- No kernel source changes."]
 
-              b_lines = format_log("/tmp/BakaSU", "https://github.com/Baka-SU/BakaSU", prev_b, bakasu_sha, limit=20)
+              b_subj, b_lines = format_log("/tmp/BakaSU", "https://github.com/Baka-SU/BakaSU", prev_b, bakasu_sha, limit=20)
               if b_lines:
                   lines += ["", f"### BakaSU Changes (`{prev_b[:7]}..{bakasu_sha[:7]}`)", *b_lines]
 
-              r_lines = format_log(".", f"https://github.com/{repo}", prev_r, riveros_sha, limit=20)
+              r_subj, r_lines = format_log(".", f"https://github.com/{repo}", prev_r, riveros_sha, limit=20)
               if r_lines:
                   lines += ["", f"### Riverose Changes (`{prev_r[:7]}..{riveros_sha[:7]}`)", *r_lines]
+
+              tg_changes = k_subj if k_subj else ([f"BakaSU: {s}" for s in b_subj] + [f"Workflow: {s}" for s in r_subj])
 
           lines += [
               "",
@@ -319,6 +324,15 @@ jobs:
           ]
 
           pathlib.Path("/tmp/release-notes.md").write_text("\n".join(lines) + "\n")
+          pathlib.Path("/tmp/telegram-meta.json").write_text(json.dumps({
+              "tag": tag,
+              "is_prerelease": is_prerelease,
+              "linux_ver": linux_ver,
+              "bakasu": f"{bakasu_tag}-{bakasu_short}",
+              "susfs_ver": susfs_ver,
+              "prev_tag": prev[0] if prev is not None else None,
+              "changes": tg_changes,
+          }))
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write(f"TAG={tag}\n")
               f.write(f"IS_PRERELEASE={'true' if is_prerelease else 'false'}\n")
@@ -342,3 +356,78 @@ jobs:
               --notes-file /tmp/release-notes.md \
               $PRERELEASE_FLAG
           fi
+
+      - name: Send Telegram notification
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          if [[ -z "${TELEGRAM_BOT_TOKEN:-}" || -z "${TELEGRAM_CHAT_ID:-}" ]]; then
+            echo "Telegram secrets not configured; skipping notification."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import html
+          import json
+          import os
+          import pathlib
+          import urllib.request
+
+          token = os.environ["TELEGRAM_BOT_TOKEN"]
+          chat_id = os.environ["TELEGRAM_CHAT_ID"]
+          repo = os.environ["GITHUB_REPO"]
+          meta = json.loads(pathlib.Path("/tmp/telegram-meta.json").read_text())
+
+          files = sorted(p.name for p in pathlib.Path("release-assets").glob("*.zip"))
+          title = f"Riverose {meta['tag']}"
+          if meta["is_prerelease"]:
+              title += " (Pre-release)"
+
+          lines = [
+              f"<b>{html.escape(title)}</b>",
+              "",
+              f"<b>Linux:</b> <code>{html.escape(meta['linux_ver'])}</code>",
+              f"<b>BakaSU:</b> <code>{html.escape(meta['bakasu'])}</code> | <b>SUSFS:</b> <code>{html.escape(meta['susfs_ver'])}</code>",
+          ]
+
+          if files:
+              lines += ["", "<b>Builds:</b>"] + [f"• <code>{html.escape(f)}</code>" for f in files]
+
+          changes = meta.get("changes", [])
+          lines += ["", "<b>Changes:</b>"]
+          if meta["prev_tag"] is None:
+              lines.append("• Initial release")
+          elif changes:
+              lines += [f"• {html.escape(c)}" for c in changes[:10]]
+              if len(changes) > 10:
+                  lines.append(f"• ... and {len(changes) - 10} more")
+          else:
+              lines.append("• No kernel source changes")
+
+          rel_url = f"https://github.com/{repo}/releases/tag/{meta['tag']}"
+          text = "\n".join(lines)
+          if len(text) > 4000:
+              text = text[:3950] + "\n..."
+
+          payload = json.dumps({
+              "chat_id": chat_id,
+              "text": text,
+              "parse_mode": "HTML",
+              "disable_web_page_preview": True,
+              "reply_markup": {
+                  "inline_keyboard": [[{"text": "Download", "url": rel_url}]],
+              },
+          }).encode()
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+              method="POST",
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              body = json.loads(resp.read().decode())
+              if not body.get("ok"):
+                  raise SystemExit(f"Telegram API error: {body}")
+          print("Telegram notification sent.")
+          PY
