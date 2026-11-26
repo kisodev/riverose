@@ -1,0 +1,344 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Kernel variant to build
+        type: choice
+        default: all
+        options:
+          - all
+          - riverose
+          - riverosu
+      device:
+        description: Target device to build
+        type: choice
+        default: all
+        options:
+          - all
+          - dipper
+          - beryllium
+          - equuleus
+          - perseus
+          - polaris
+          - ursa
+      publish_release:
+        description: Publish artifacts as a GitHub Release
+        type: boolean
+        default: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      kernel_sha: ${{ steps.resolve-refs.outputs.kernel_sha }}
+      bakasu_sha: ${{ steps.resolve-refs.outputs.bakasu_sha }}
+      ak3_sha: ${{ steps.resolve-refs.outputs.ak3_sha }}
+    steps:
+      - name: Compute build matrix
+        id: set-matrix
+        env:
+          INPUT_VARIANT: ${{ inputs.variant || 'all' }}
+          INPUT_DEVICE: ${{ inputs.device || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          variants = ["riverose", "riverosu"]
+          devices = ["dipper", "beryllium", "equuleus", "perseus", "polaris", "ursa"]
+          v_filter = os.environ["INPUT_VARIANT"]
+          d_filter = os.environ["INPUT_DEVICE"]
+          include = [
+              {"variant": v, "device": d}
+              for v in variants if v_filter in ("all", v)
+              for d in devices if d_filter in ("all", d)
+          ]
+          payload = json.dumps({"include": include})
+          print("matrix=" + payload)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={payload}\n")
+          PY
+
+      - name: Resolve upstream commits
+        id: resolve-refs
+        run: |
+          KERNEL_SHA="$(git ls-remote https://github.com/kisodev/android_kernel_xiaomi_sdm845.git refs/heads/17.0 | awk '{print $1}')"
+          BAKASU_SHA="$(git ls-remote https://github.com/Baka-SU/BakaSU.git HEAD | awk '{print $1}')"
+          AK3_SHA="$(git ls-remote https://github.com/kisodev/AnyKernel3.git refs/heads/Mi845 | awk '{print $1}')"
+          test -n "$KERNEL_SHA"
+          test -n "$BAKASU_SHA"
+          test -n "$AK3_SHA"
+          {
+            echo "kernel_sha=$KERNEL_SHA"
+            echo "bakasu_sha=$BAKASU_SHA"
+            echo "ak3_sha=$AK3_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout riverose
+        uses: actions/checkout@v7
+
+      - name: Clone kernel source
+        run: |
+          git init /tmp/kernel
+          git -C /tmp/kernel fetch --depth 1 https://github.com/kisodev/android_kernel_xiaomi_sdm845.git "${{ needs.prepare.outputs.kernel_sha }}"
+          git -C /tmp/kernel checkout --detach FETCH_HEAD
+
+      - name: Checkout AnyKernel3
+        uses: actions/checkout@v7
+        with:
+          repository: kisodev/AnyKernel3
+          ref: ${{ needs.prepare.outputs.ak3_sha }}
+          path: AnyKernel3
+          fetch-depth: 1
+
+      - name: Clone BakaSU
+        if: matrix.variant == 'riverosu'
+        run: |
+          git clone https://github.com/Baka-SU/BakaSU.git BakaSU
+          git -C BakaSU reset --hard "${{ needs.prepare.outputs.bakasu_sha }}"
+
+      - name: Cache AOSP Clang r563880c
+        id: cache-clang
+        uses: actions/cache@v6
+        with:
+          path: toolchain
+          key: clang-r563880c-f8439f0628d799092dd07df440a6334cab28939c
+
+      - name: Download AOSP Clang r563880c
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p toolchain
+          curl -fSL --retry 3 --retry-delay 5 "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/f8439f0628d799092dd07df440a6334cab28939c/clang-r563880c.tar.gz" | tar -xz -C toolchain
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential flex libelf-dev libssl-dev \
+            python3 zip cpio xz-utils zstd \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Build kernel and package AnyKernel3 zip
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VERSION_TAG="${GITHUB_REF_NAME}"
+          else
+            VERSION_TAG="$(date -u +%Y%m%d)"
+          fi
+          ARGS=(
+            --variant "${{ matrix.variant }}"
+            --device "${{ matrix.device }}"
+            --kernel-dir /tmp/kernel
+            --anykernel-dir AnyKernel3
+            --toolchain-dir toolchain
+            --version-tag "${VERSION_TAG}"
+          )
+          if [[ "${{ matrix.variant }}" == "riverosu" ]]; then
+            ARGS+=(--bakasu-dir BakaSU)
+          fi
+          ./scripts/build.sh "${ARGS[@]}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: riverose-${{ matrix.variant }}-${{ matrix.device }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    if: startsWith(github.ref, 'refs/tags/') || inputs.publish_release == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout riverose
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: riverose-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          KERNEL_SHA: ${{ needs.prepare.outputs.kernel_sha }}
+          BAKASU_SHA: ${{ needs.prepare.outputs.bakasu_sha }}
+          RIVEROS_SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          git clone --filter=blob:none --no-checkout --single-branch --branch 17.0 \
+            https://github.com/kisodev/android_kernel_xiaomi_sdm845.git /tmp/kernel-meta
+          if ! git -C /tmp/kernel-meta cat-file -e "${KERNEL_SHA}^{commit}" 2>/dev/null; then
+            git -C /tmp/kernel-meta fetch --filter=blob:none origin "${KERNEL_SHA}"
+          fi
+
+          git clone https://github.com/Baka-SU/BakaSU.git /tmp/BakaSU
+          git -C /tmp/BakaSU reset --hard "${BAKASU_SHA}"
+
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+          import re
+          import subprocess
+
+          repo = os.environ["GITHUB_REPO"]
+          kernel_sha = os.environ["KERNEL_SHA"]
+          bakasu_sha = os.environ["BAKASU_SHA"]
+          riveros_sha = os.environ["RIVEROS_SHA"]
+          ref_type = os.environ["REF_TYPE"]
+          ref_name = os.environ["REF_NAME"]
+          run_number = os.environ["RUN_NUMBER"]
+
+          def out(cmd, cwd=None, check=True):
+              p = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+              if check and p.returncode != 0:
+                  raise RuntimeError(f"{cmd} failed: {p.stderr}")
+              return p.returncode, p.stdout.strip()
+
+          if ref_type == "tag":
+              tag = ref_name
+              is_prerelease = False
+          else:
+              today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+              tag = f"nightly-{today}-{run_number}"
+              is_prerelease = True
+
+          _, makefile = out(["git", "-C", "/tmp/kernel-meta", "show", f"{kernel_sha}:Makefile"])
+          mk = {}
+          for line in makefile.splitlines()[:20]:
+              m = re.match(r"^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)\s*=\s*(.*)$", line)
+              if m:
+                  mk[m.group(1)] = m.group(2).strip()
+          _, tree_names = out(["git", "-C", "/tmp/kernel-meta", "ls-tree", "--name-only", kernel_sha])
+          localver = ""
+          for fname in sorted(n for n in tree_names.splitlines() if n.startswith("localversion")):
+              _, content = out(["git", "-C", "/tmp/kernel-meta", "show", f"{kernel_sha}:{fname}"])
+              localver += content.strip()
+          linux_ver = f"{mk['VERSION']}.{mk['PATCHLEVEL']}.{mk['SUBLEVEL']}{mk.get('EXTRAVERSION', '')}{localver}"
+
+          rc, b_tag = out(["git", "-C", "/tmp/BakaSU", "describe", "--abbrev=0", "--tags"], check=False)
+          bakasu_tag = b_tag if rc == 0 and b_tag else "unknown"
+          _, b_count = out(["git", "-C", "/tmp/BakaSU", "rev-list", "--count", "HEAD"])
+          bakasu_code = 30000 + int(b_count) + 700
+          bakasu_short = bakasu_sha[:8]
+
+          susfs_ver = "unknown"
+          for pfile in sorted(pathlib.Path("patches/kernel").glob("*.patch")):
+              m = re.search(r'#define\s+SUSFS_VERSION\s+"([^"]+)"', pfile.read_text())
+              if m:
+                  susfs_ver = m.group(1)
+
+          meta_re = re.compile(r"<!--\s*riverose-meta:\s*kernel=([0-9a-f]+)\s+bakasu=([0-9a-f]+)\s+riverose=([0-9a-f]+)\s*-->")
+          prev = None
+          rc, raw_rels = out(["gh", "release", "list", "--repo", repo, "--limit", "30", "--json", "tagName,isPrerelease,isDraft"], check=False)
+          if rc == 0 and raw_rels:
+              for rel in json.loads(raw_rels):
+                  if rel["isDraft"] or rel["tagName"] == tag:
+                      continue
+                  if not is_prerelease and rel["isPrerelease"]:
+                      continue
+                  r_rc, body_json = out(["gh", "release", "view", rel["tagName"], "--repo", repo, "--json", "body"], check=False)
+                  if r_rc == 0:
+                      m = meta_re.search(json.loads(body_json).get("body", ""))
+                      if m:
+                          prev = (rel["tagName"], m.group(1), m.group(2), m.group(3))
+                          break
+
+          def format_log(git_dir, base_url, old_sha, new_sha, limit=50):
+              if old_sha == new_sha:
+                  return []
+              rc_anc, _ = out(["git", "-C", git_dir, "merge-base", "--is-ancestor", old_sha, new_sha], check=False)
+              if rc_anc != 0:
+                  return [f"- Updated from `{old_sha[:7]}` to [`{new_sha[:7]}`]({base_url}/commit/{new_sha})"]
+              _, raw = out(["git", "-C", git_dir, "log", "--no-merges", "--format=%H%x00%s", f"{old_sha}..{new_sha}"])
+              entries = [line.split("\x00", 1) for line in raw.splitlines() if "\x00" in line]
+              if not entries:
+                  return []
+              lines = [f"- {subj} ([`{sha[:7]}`]({base_url}/commit/{sha}))" for sha, subj in entries[:limit]]
+              if len(entries) > limit:
+                  lines.append(f"- ... and {len(entries) - limit} more commits ([compare]({base_url}/compare/{old_sha[:7]}...{new_sha[:7]}))")
+              return lines
+
+          lines = []
+          if prev is None:
+              lines.append("Initial release.")
+          else:
+              prev_tag = prev[0]
+              lines.append(f"Changes since [`{prev_tag}`](https://github.com/{repo}/releases/tag/{prev_tag}).")
+
+          lines += [
+              "",
+              "### Build Info",
+              f"- **Linux**: `{linux_ver}`",
+              f"- **Kernel source**: [`kisodev/android_kernel_xiaomi_sdm845@{kernel_sha[:7]}`](https://github.com/kisodev/android_kernel_xiaomi_sdm845/commit/{kernel_sha})",
+              f"- **BakaSU**: `{bakasu_tag}-{bakasu_short}` (`{bakasu_code}`, [`{bakasu_short}`](https://github.com/Baka-SU/BakaSU/commit/{bakasu_sha}))",
+              f"- **SUSFS**: `{susfs_ver}`",
+              "- **Toolchain**: AOSP Clang `r563880c` (`21.0.0`)",
+          ]
+
+          if prev is not None:
+              _, prev_k, prev_b, prev_r = prev
+              k_lines = format_log("/tmp/kernel-meta", "https://github.com/kisodev/android_kernel_xiaomi_sdm845", prev_k, kernel_sha, limit=50)
+              lines += ["", f"### Kernel Changes (`{prev_k[:7]}..{kernel_sha[:7]}`)" if prev_k != kernel_sha else "### Kernel Changes"]
+              lines += k_lines if k_lines else ["- No kernel source changes."]
+
+              b_lines = format_log("/tmp/BakaSU", "https://github.com/Baka-SU/BakaSU", prev_b, bakasu_sha, limit=20)
+              if b_lines:
+                  lines += ["", f"### BakaSU Changes (`{prev_b[:7]}..{bakasu_sha[:7]}`)", *b_lines]
+
+              r_lines = format_log(".", f"https://github.com/{repo}", prev_r, riveros_sha, limit=20)
+              if r_lines:
+                  lines += ["", f"### Riverose Changes (`{prev_r[:7]}..{riveros_sha[:7]}`)", *r_lines]
+
+          lines += [
+              "",
+              f"<!-- riverose-meta: kernel={kernel_sha} bakasu={bakasu_sha} riverose={riveros_sha} -->",
+          ]
+
+          pathlib.Path("/tmp/release-notes.md").write_text("\n".join(lines) + "\n")
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"TAG={tag}\n")
+              f.write(f"IS_PRERELEASE={'true' if is_prerelease else 'false'}\n")
+          print(pathlib.Path("/tmp/release-notes.md").read_text())
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file /tmp/release-notes.md $PRERELEASE_FLAG
+            gh release upload "$TAG" release-assets/*.zip --clobber
+          else
+            gh release create "$TAG" release-assets/*.zip \
+              --title "$TAG" \
+              --notes-file /tmp/release-notes.md \
+              $PRERELEASE_FLAG
+          fi
