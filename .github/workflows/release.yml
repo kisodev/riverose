@@ -489,12 +489,12 @@ jobs:
           if meta["is_prerelease"]:
               title += " (Pre-release)"
 
-          variant_parts = []
+          variant_lines = []
           if "riverose" in variants_found:
-              variant_parts.append("riverose (Vanilla)")
+              variant_lines.append("•  riverose (Vanilla)")
           if "riverosu" in variants_found:
-              variant_parts.append(
-                  f"riverosu (BakaSU {html.escape(meta['bakasu_tag'])} ({meta['bakasu_code']}) + SUSFS {html.escape(meta['susfs_ver'])})"
+              variant_lines.append(
+                  f"•  riverosu (BakaSU {html.escape(meta['bakasu_tag'])} ({meta['bakasu_code']}) + SUSFS {html.escape(meta['susfs_ver'])})"
               )
 
           header_lines = [
@@ -503,10 +503,11 @@ jobs:
               "👤 <b>Maintainer:</b> neroices",
               f"📱 <b>Devices:</b> {html.escape(', '.join(devices_found))}",
               f"🐧 <b>Linux:</b> {html.escape(meta['linux_ver'])}",
-              f"⚙️ <b>Variants:</b> {' · '.join(variant_parts)}",
+              "⚙️ <b>Variants:</b>",
+              *variant_lines,
               f"📅 <b>Date:</b> {html.escape(meta['build_date'])}",
               "",
-              "<b>Changes:</b>",
+              "📋 <b>Changelog:</b>",
           ]
 
           tags = ["#riverose"]
@@ -521,6 +522,8 @@ jobs:
           budget = limit - len(header) - len(footer) - 3
 
           changes = meta.get("changes", [])
+          compare_url = meta.get("compare_url")
+          hidden_changes = 0
           if meta["prev_tag"] is None:
               change_block = "• Initial release"
           elif not changes:
@@ -530,29 +533,29 @@ jobs:
               wrap_close = "</blockquote>"
               inner_budget = budget - len(wrap_open) - len(wrap_close)
               chosen = []
-              for idx, subj in enumerate(changes[:10]):
+              for subj in changes[:10]:
                   item = f"• {html.escape(subj[:120] + ('...' if len(subj) > 120 else ''))}"
-                  remaining = len(changes) - (idx + 1)
-                  more = f"\n• ... and {remaining} more" if remaining > 0 else ""
-                  candidate = "\n".join(chosen + [item]) + more
+                  candidate = "\n".join(chosen + [item])
                   if len(candidate) <= inner_budget:
                       chosen.append(item)
                   else:
                       break
+              hidden_changes = len(changes) - len(chosen)
               if chosen:
-                  remaining = len(changes) - len(chosen)
-                  if remaining > 0:
-                      chosen.append(f"• ... and {remaining} more")
                   change_block = wrap_open + "\n".join(chosen) + wrap_close
               else:
                   change_block = f"• {len(changes)} updates (see GitHub Release)"
 
           text = f"{header}\n{change_block}\n\n{footer}"
           rel_url = f"https://github.com/{repo}/releases/tag/{meta['tag']}"
-          buttons = [{"text": "Download", "url": rel_url}]
+          rows = []
+          if compare_url and hidden_changes > 0:
+              rows.append([{"text": f"Full Changelog ({hidden_changes} more)", "url": compare_url}])
+          action_buttons = [{"text": "Download", "url": rel_url}]
           if donate_url:
-              buttons.append({"text": "Donate", "url": donate_url})
-          reply_markup = {"inline_keyboard": [buttons]}
+              action_buttons.append({"text": "Donate", "url": donate_url})
+          rows.append(action_buttons)
+          reply_markup = {"inline_keyboard": rows}
 
           if banner.is_file():
               boundary = uuid.uuid4().hex
