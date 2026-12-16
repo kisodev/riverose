@@ -268,7 +268,7 @@ jobs:
           is_prerelease = os.environ["REF_TYPE"] != "tag" and os.environ["INPUT_PRERELEASE"].lower() == "true"
 
           def out(cmd, cwd=None, check=True):
-              p = subprocess.run(cmd, cwd=cwd, text=True, capture_output=True)
+              p = subprocess.run(cmd, cwd=cwd, text=True, encoding="utf-8", errors="replace", capture_output=True)
               if check and p.returncode != 0:
                   raise RuntimeError(f"{cmd} failed: {p.stderr}")
               return p.returncode, p.stdout.strip()
@@ -314,21 +314,53 @@ jobs:
                           prev = (rel["tagName"], m.group(1), m.group(2), m.group(3))
                           break
 
-          def format_log(git_dir, base_url, old_sha, new_sha, limit=50):
+          kernel_url = "https://github.com/kisodev/android_kernel_xiaomi_sdm845"
+
+          def kernel_base(old_sha, new_sha, prev_tag):
+              tag_match = re.search(r"(r\d+)$", prev_tag)
+              kernel_tag = tag_match.group(1) if tag_match else prev_tag
+              tag_ref = f"refs/tags/{kernel_tag}^{{commit}}"
+              rc_tag, tag_sha = out(["git", "-C", "/tmp/kernel-meta", "rev-parse", "-q", "--verify", tag_ref], check=False)
+              if rc_tag == 0 and tag_sha:
+                  rc_anc, _ = out(["git", "-C", "/tmp/kernel-meta", "merge-base", "--is-ancestor", tag_sha, new_sha], check=False)
+                  if rc_anc == 0:
+                      return tag_sha
               if old_sha == new_sha:
-                  return [], []
-              rc_anc, _ = out(["git", "-C", git_dir, "merge-base", "--is-ancestor", old_sha, new_sha], check=False)
-              if rc_anc != 0:
-                  msg = f"Updated from {old_sha[:7]} to {new_sha[:7]}"
-                  return [msg], [f"- Updated from `{old_sha[:7]}` to [`{new_sha[:7]}`]({base_url}/commit/{new_sha})"]
-              _, raw = out(["git", "-C", git_dir, "log", "--no-merges", "--format=%H%x00%s", f"{old_sha}..{new_sha}"])
+                  return old_sha
+              rc_anc, _ = out(["git", "-C", "/tmp/kernel-meta", "merge-base", "--is-ancestor", old_sha, new_sha], check=False)
+              if rc_anc == 0:
+                  return old_sha
+              rc, subject = out(["git", "-C", "/tmp/kernel-meta", "show", "-s", "--format=%s", old_sha], check=False)
+              if rc != 0 or not subject:
+                  api_path = f"repos/kisodev/android_kernel_xiaomi_sdm845/git/commits/{old_sha}"
+                  rc, message = out(["gh", "api", api_path, "--jq", ".message"], check=False)
+                  if rc != 0 or not message:
+                      rc, payload = out(["curl", "-fsSL", "https://api.github.com/" + api_path], check=False)
+                      message = ""
+                      if rc == 0 and payload:
+                          try:
+                              message = json.loads(payload).get("message", "")
+                          except ValueError:
+                              message = ""
+                  subject = message.splitlines()[0] if message else ""
+              if not subject:
+                  return None
+              _, raw = out(["git", "-C", "/tmp/kernel-meta", "log", "--no-merges", "--fixed-strings", "--grep", subject, "--format=%H%x00%s", new_sha])
+              for line in raw.splitlines():
+                  sha, sep, subj = line.partition("\x00")
+                  if sep and subj == subject:
+                      return sha
+              return None
+
+          def format_log(base_url, base_sha, new_sha, limit=50):
+              _, raw = out(["git", "-C", "/tmp/kernel-meta", "log", "--no-merges", "--format=%H%x00%s", f"{base_sha}..{new_sha}"])
               entries = [line.split("\x00", 1) for line in raw.splitlines() if "\x00" in line]
               if not entries:
                   return [], []
               subjects = [subj for _, subj in entries]
               lines = [f"- {subj} ([`{sha[:7]}`]({base_url}/commit/{sha}))" for sha, subj in entries[:limit]]
               if len(entries) > limit:
-                  lines.append(f"- ... and {len(entries) - limit} more commits ([compare]({base_url}/compare/{old_sha[:7]}...{new_sha[:7]}))")
+                  lines.append(f"- ... and {len(entries) - limit} more commits ([compare]({base_url}/compare/{base_sha[:7]}...{new_sha[:7]}))")
               return subjects, lines
 
           lines = []
@@ -343,27 +375,33 @@ jobs:
               "### Build Info",
               f"- **Linux**: `{linux_ver}`",
               f"- **Kernel source**: [`kisodev/android_kernel_xiaomi_sdm845@{kernel_sha[:7]}`](https://github.com/kisodev/android_kernel_xiaomi_sdm845/commit/{kernel_sha})",
-              f"- **BakaSU**: `{bakasu_tag}-{bakasu_short}` (`{bakasu_code}`, [`{bakasu_short}`](https://github.com/Baka-SU/BakaSU/commit/{bakasu_sha}))",
-              f"- **SUSFS**: `{susfs_ver}`",
               "- **Toolchain**: AOSP Clang `r563880c` (`21.0.0`)",
+              "",
+              "### Variants",
+              "- **riverose**: vanilla",
+              "- **riverosu**: BakaSU + SUSFS",
+              f"  - **BakaSU**: `{bakasu_tag}-{bakasu_short}` (`{bakasu_code}`, [`{bakasu_short}`](https://github.com/Baka-SU/BakaSU/commit/{bakasu_sha}))",
+              f"  - **SUSFS**: `{susfs_ver}`",
           ]
 
           tg_changes = []
+          compare_url = None
           if prev is not None:
-              _, prev_k, prev_b, prev_r = prev
-              k_subj, k_lines = format_log("/tmp/kernel-meta", "https://github.com/kisodev/android_kernel_xiaomi_sdm845", prev_k, kernel_sha, limit=50)
-              lines += ["", f"### Kernel Changes (`{prev_k[:7]}..{kernel_sha[:7]}`)" if prev_k != kernel_sha else "### Kernel Changes"]
+              prev_tag, prev_k, _, _ = prev
+              base_k = kernel_base(prev_k, kernel_sha, prev_tag)
+              if base_k is None:
+                  range_from = prev_k
+                  k_subj = [f"Updated from {prev_k[:7]} to {kernel_sha[:7]}"]
+                  k_lines = [f"- Updated from `{prev_k[:7]}` to [`{kernel_sha[:7]}`]({kernel_url}/commit/{kernel_sha})"]
+              else:
+                  range_from = base_k
+                  k_subj, k_lines = format_log(kernel_url, base_k, kernel_sha, limit=50)
+                  if base_k != kernel_sha:
+                      compare_url = f"{kernel_url}/compare/{base_k[:7]}...{kernel_sha[:7]}"
+              header = f"### Kernel Changes (`{range_from[:7]}..{kernel_sha[:7]}`)" if range_from != kernel_sha else "### Kernel Changes"
+              lines += ["", header]
               lines += k_lines if k_lines else ["- No kernel source changes."]
-
-              b_subj, b_lines = format_log("/tmp/BakaSU", "https://github.com/Baka-SU/BakaSU", prev_b, bakasu_sha, limit=20)
-              if b_lines:
-                  lines += ["", f"### BakaSU Changes (`{prev_b[:7]}..{bakasu_sha[:7]}`)", *b_lines]
-
-              r_subj, r_lines = format_log(".", f"https://github.com/{repo}", prev_r, riveros_sha, limit=20)
-              if r_lines:
-                  lines += ["", f"### Riverose Changes (`{prev_r[:7]}..{riveros_sha[:7]}`)", *r_lines]
-
-              tg_changes = k_subj if k_subj else ([f"BakaSU: {s}" for s in b_subj] + [f"Workflow: {s}" for s in r_subj])
+              tg_changes = k_subj
 
           lines += [
               "",
@@ -382,6 +420,7 @@ jobs:
               "build_date": build_date,
               "prev_tag": prev[0] if prev is not None else None,
               "changes": tg_changes,
+              "compare_url": compare_url,
           }))
           with open(os.environ["GITHUB_ENV"], "a") as f:
               f.write(f"TAG={tag}\n")
