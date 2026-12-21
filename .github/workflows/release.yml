@@ -91,7 +91,7 @@ jobs:
               version_tag = ref_name
           else:
               today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
-              pat = re.compile(rf"^{today}-r(\d+)$")
+              pat = re.compile(r"^\d{8}-r(\d+)$")
               max_rev = 0
 
               p = subprocess.run(
